@@ -1,0 +1,12 @@
+bin/
+build/
+sketches/*/.build/
+last_sketch.txt
+*.obj
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ppm
+*.mp4

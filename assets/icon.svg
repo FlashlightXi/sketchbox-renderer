@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1A2540"/>
+      <stop offset="1" stop-color="#0B111E"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#4F8CFF"/>
+      <stop offset="1" stop-color="#3FB950"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <rect x="8.5" y="8.5" width="239" height="239" rx="55.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08"/>
+
+  <!-- the box (open top) -->
+  <path d="M68 128 L128 158 L128 218 L68 188 Z" fill="#E9ECF2"/>
+  <path d="M128 158 L188 128 L188 188 L128 218 Z" fill="#B9C1D0"/>
+  <path d="M128 98 L188 128 L128 158 L68 128 Z" fill="#0A0F1A"/>
+  <path d="M128 98 L188 128 L128 158 L68 128 Z" fill="none" stroke="#E9ECF2" stroke-width="4" stroke-linejoin="round"/>
+
+  <!-- ++ printed on the front face -->
+  <g transform="matrix(1,0.5,0,1,0,0)" stroke="#1A2540" stroke-width="7" stroke-linecap="round">
+    <path d="M78 124 H94 M86 116 V132"/>
+    <path d="M102 124 H118 M110 116 V132"/>
+  </g>
+
+  <!-- a sketch stroke drawn out of the box, ending in a bezier handle -->
+  <path d="M124 132 C 96 84, 150 58, 180 54" fill="none" stroke="url(#ink)" stroke-width="14" stroke-linecap="round"/>
+  <line x1="180" y1="54" x2="212" y2="72" stroke="#EDEFF3" stroke-opacity="0.75" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="180" cy="54" r="9" fill="#3FB950" stroke="#0B111E" stroke-width="3"/>
+  <circle cx="212" cy="72" r="7" fill="#0B111E" stroke="#EDEFF3" stroke-width="3"/>
+</svg>
