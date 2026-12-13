@@ -94,3 +94,6 @@ The code font is JetBrains Mono when installed, then Cascadia Mono, then Consola
 ## Layout
 - `src/`: the app (`app.cpp`), renderer (`engine.cpp`), TrueType reader and rasterizer (`font.cpp`), GL loader (`gl.cpp`), NVENC exporter (`exporter.cpp`), and the sketch compiler (`builder.cpp`).
 - `include/sketchbox.h`: the sketch API.
+
+## License
+MIT, see [LICENSE](LICENSE).
