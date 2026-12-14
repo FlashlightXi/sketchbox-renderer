@@ -149,7 +149,7 @@ inline void noTint() { sb->noTint(); }
 inline void clip(float x, float y, float w, float h) { sb->clip(x, y, w, h); }
 inline void noClip() { sb->clip(0, 0, 0, 0); }
 
-// Text: fonts are .ttf files (path relative to the sketch folder) or installed font names ("Segoe UI").
+// Text: fonts are .ttf or .otf files (path relative to the sketch folder) or installed font names ("Segoe UI").
 // text() places strings at exact sub-pixel positions.
 inline PFont loadFont(const std::string& p) { return sb->loadFont(p.c_str()); }
 inline bool fontHas(PFont f, uint32_t cp) { return sb->fontHas(f, cp) != 0; }

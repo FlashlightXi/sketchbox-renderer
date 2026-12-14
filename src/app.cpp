@@ -228,7 +228,7 @@ static const char* TEMPLATE =
   "  size(1920, 1080);      // video size in pixels\n"
   "  frameRate(60);\n"
   "  setLength(10 * 60);    // 10 seconds of video\n"
-  "  font = loadFont(\"Segoe UI\");   // an installed font, or a .ttf in this sketch's data folder\n"
+  "  font = loadFont(\"Segoe UI\");   // an installed font, or a .ttf / .otf in this sketch's data folder\n"
   "}\n"
   "\n"
   "// Runs for every frame. frame() counts 0, 1, 2 ... up to the length.\n"

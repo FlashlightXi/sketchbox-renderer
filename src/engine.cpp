@@ -246,6 +246,13 @@ static std::wstring widen(const std::string& s) {
   return w;
 }
 
+static std::string narrow(const wchar_t* w) {
+  int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+  std::string s(n ? n - 1 : 0, '\0');
+  if (n) WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr);
+  return s;
+}
+
 static std::string resolve(const std::string& p) {
   if (p.size() > 1 && (p[1] == ':' || p[0] == '\\' || p[0] == '/')) return p;
   std::string d = s_sketchPath + "data/" + p;   // like Processing: the sketch's data folder first
@@ -321,25 +328,25 @@ static void resizeLikeProcessing(const ImageData& src, ImageData& out, int w, in
 // ---------------------------------------------------------------- fonts / text
 static std::string systemFontFile(const std::string& name) {
   HKEY k;
-  std::string found;
-  if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", 0, KEY_READ, &k) == ERROR_SUCCESS) {
-    char valName[512]; char data[512];
+  std::wstring found, want = widen(name);   // wide strings: font names and file names can be Japanese, Korean, ...
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+    wchar_t valName[512], data[512];
     for (DWORD i = 0;; i++) {
-      DWORD vn = sizeof(valName), dn = sizeof(data), type = 0;
-      if (RegEnumValueA(k, i, valName, &vn, nullptr, &type, (LPBYTE) data, &dn) != ERROR_SUCCESS) break;
-      std::string v(valName);
+      DWORD vn = 512, dn = sizeof(data), type = 0;
+      if (RegEnumValueW(k, i, valName, &vn, nullptr, &type, (LPBYTE) data, &dn) != ERROR_SUCCESS) break;
+      std::wstring v(valName);
       // "Nirmala UI (TrueType)" or "Nirmala UI & Nirmala UI Semilight (TrueType)"
-      std::string first = v.substr(0, v.find(" (")); first = first.substr(0, first.find(" & "));
-      if (_stricmp(first.c_str(), name.c_str()) == 0) { found = std::string(data, strnlen(data, dn)); break; }
+      std::wstring first = v.substr(0, v.find(L" (")); first = first.substr(0, first.find(L" & "));
+      if (_wcsicmp(first.c_str(), want.c_str()) == 0) { found = std::wstring(data, wcsnlen(data, dn / sizeof(wchar_t))); break; }
     }
     RegCloseKey(k);
   }
   if (found.empty()) return "";
-  if (found.find(':') == std::string::npos) {
-    char win[MAX_PATH]; GetWindowsDirectoryA(win, MAX_PATH);
-    found = std::string(win) + "\\Fonts\\" + found;
+  if (found.find(L':') == std::wstring::npos) {
+    wchar_t win[MAX_PATH]; GetWindowsDirectoryW(win, MAX_PATH);
+    found = std::wstring(win) + L"\\Fonts\\" + found;
   }
-  return found;
+  return narrow(found.c_str());
 }
 
 static Font* fontOf(int id) { return (id >= 0 && id < (int) s_fonts.size()) ? &s_fonts[id]->font : nullptr; }
