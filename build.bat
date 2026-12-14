@@ -11,7 +11,7 @@ if not exist build\obj mkdir build\obj
 rc /nologo /fo build\obj\app.res src\app.rc
 if errorlevel 1 (echo BUILD FAILED & exit /b 1)
 cl /nologo /O2 /std:c++17 /EHsc /MD /utf-8 /W3 /wd4244 /wd4305 /wd4267 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS ^
-  src\app.cpp src\engine.cpp src\font.cpp src\gl.cpp src\exporter.cpp src\builder.cpp src\editor.cpp ^
+  src\app.cpp src\engine.cpp src\font.cpp src\gl.cpp src\exporter.cpp src\mp4.cpp src\mfsink.cpp src\builder.cpp src\editor.cpp ^
   /Fo"build\obj\\" /Fe"bin\Sketchbox.exe" /link build\obj\app.res /SUBSYSTEM:WINDOWS /INCREMENTAL:NO
 if errorlevel 1 (echo BUILD FAILED & exit /b 1)
 echo Built bin\Sketchbox.exe

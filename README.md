@@ -1,17 +1,17 @@
 # Sketchbox
 
-A general-purpose video renderer for C++ sketches, with a Processing-style API. It draws on the GPU and exports with NVENC, as fast as the graphics card can encode. Use it for animations, motion graphics, data visualizations, generative art: anything you can draw frame by frame.
+A general-purpose video renderer for C++ sketches, with a Processing-style API. It draws on the GPU and encodes video itself, on the graphics card where it can. Use it for animations, motion graphics, data visualizations, generative art: anything you can draw frame by frame.
 
 - **Sketches**: each one is a folder in `sketches/` with one `.cpp` file (plus an optional `data/` folder), like Processing.
 - **Run**: the app compiles the sketch with Visual Studio's C++ compiler in about 1–2 s and plays it in the preview.
 - **Live edits**: press Ctrl+S, or save from another editor. The sketch rebuilds and stays at the same frame.
 - **Timeline**: play, pause and scrub through the video; every frame is reachable.
-- **Export video**: writes an MP4 at the sketch's frame rate, uncapped. A progress card shows the live frame, fps and time left, and you can cancel.
+- **Export video** (Ctrl+E): a screen with a preview, draggable start and end points (I / O set them, Space plays the selection), format, quality, encoder and file. Progress shows under the video, and you can cancel.
 
 ## Requirements
 - Windows 10/11 with an OpenGL 3.3 graphics driver.
 - Visual Studio 2022 with **Desktop development with C++** (it compiles both the app and the sketches).
-- `ffmpeg.exe` on PATH, in `Sketchbox\ffmpeg\`, or in `C:\Program Files\ffmpeg*\bin`. NVENC is used on NVIDIA cards; otherwise it falls back to x264.
+- No ffmpeg needed. On an **NVIDIA GPU** export uses NVENC straight from GPU memory (HEVC or H.264). Elsewhere it uses the Windows H.264 encoder, hardware or CPU (only tested on an NVIDIA machine so far).
 
 ## Build and start
 ```
@@ -91,9 +91,14 @@ Line numbers, smooth scrolling, a draggable scrollbar (with markers for errors, 
 
 The code font is JetBrains Mono when installed, then Cascadia Mono, then Consolas.
 
+## Console
+Filters (All / Problems / Sketch output), errors with a `line N` chip (the console jumps to the first error of a failed build), a divider per run, wrapped long lines, repeated lines counted, drag or Shift+click to select (Ctrl+C, Ctrl+A, right-click), a scrollbar, "Jump to latest", and an arrow that folds it to its header.
+
 ## Layout
-- `src/`: the app (`app.cpp`), renderer (`engine.cpp`), TrueType / OpenType reader and rasterizer (`font.cpp`), GL loader (`gl.cpp`), NVENC exporter (`exporter.cpp`), and the sketch compiler (`builder.cpp`).
+- `src/`: the app (`app.cpp`), renderer (`engine.cpp`), TrueType / OpenType reader and rasterizer (`font.cpp`), GL loader (`gl.cpp`), exporter (`exporter.cpp`), MP4 writer (`mp4.cpp`), Windows encoder fallback (`mfsink.cpp`), and the sketch compiler (`builder.cpp`).
 - `include/sketchbox.h`: the sketch API.
+
+`src/third_party/nvcodec/nvEncodeAPI.h` is NVIDIA's encoder API header (MIT, notice in the file).
 
 ## License
 MIT, see [LICENSE](LICENSE).

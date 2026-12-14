@@ -2,6 +2,7 @@ bin/
 build/
 sketches/*/.build/
 last_sketch.txt
+export.txt
 *.obj
 *.exe
 *.dll

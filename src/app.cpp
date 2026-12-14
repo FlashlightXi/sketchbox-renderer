@@ -87,7 +87,8 @@ struct Rect {
   float b() const { return y + h; }
 };
 struct SketchInfo { std::string name, folder, cpp; };
-struct ConsoleLine { std::string text; color col; int errLine; };
+enum ConKind { CON_INFO, CON_OUTPUT, CON_WARN, CON_ERROR, CON_OK, CON_RUN };   // CON_RUN: the divider above each build
+struct ConsoleLine { std::string text; color col; int errLine; ConKind kind; int repeat; };
 
 static HWND g_wnd = nullptr;
 static HDC g_dc = nullptr;
@@ -97,7 +98,10 @@ static uint64_t g_savedVersion = 0;
 static Rect g_codeHeadRect;
 static float S = 1;   // DPI scale
 static int g_W = 1280, g_H = 800;
-static std::string g_root, g_sketchDir, g_ffmpeg;
+// laptops with two GPUs: render on the NVIDIA one, so frames can go straight to its encoder
+extern "C" __declspec(dllexport) unsigned long NvOptimusEnablement = 1;
+
+static std::string g_root, g_sketchDir;
 static SbApi* A = nullptr;
 static PFont F_UI, F_BOLD, F_MONO, F_CODE;
 static PImage I_LOGO, I_LOGO_BIG;   // the app icon, sized for the title bar and the empty preview
@@ -133,12 +137,23 @@ static std::string g_status; static color g_statusCol = C_DIM;
 
 // export
 static bool g_exporting = false, g_exportCancel = false;
-static int g_exFrame = 0, g_exTotal = 0; static double g_exT0 = 0; static std::string g_exPath;
+static int g_exFrame = 0, g_exTotal = 0, g_exStart = 0; static double g_exT0 = 0; static std::string g_exPath;
+// the export options screen (format, quality, encoder and length are remembered in export.txt)
+static bool g_exDialog = false, g_exNvenc = false;
+static int g_optFormat = 0, g_optQuality = 1, g_optEncoder = 0;
+static std::string g_optPath;
+static int g_exIn = 0, g_exOut = 0, g_exBack = 0;          // selected frames (inclusive); frame to return to on close
+static std::string g_exRangeFor;                           // the selection is kept while the sketch and length stay the same
+static double g_exRate = 0; static int g_exRateKey = -1;   // fps of the last export, for the time estimate
 static double g_toastUntil = 0; static std::string g_toastText, g_toastPath;
 
 // UI
 static std::vector<ConsoleLine> g_console; static float g_consoleScroll = 0; static bool g_consoleStick = true;
 static float g_sideScroll = 0;
+static int g_conFilter = 0;                               // 0 everything, 1 problems, 2 the sketch's own output
+static int g_conSelA = -1, g_conSelB = -1;               // selected lines (indices into g_console), anchor and end
+static bool g_conFocus = false;                           // Ctrl+C / Ctrl+A go to the console
+static int g_conJump = -1;                                // bring this line into view (the first error of a failed build)
 static float g_conH = 150;                                // console height in unscaled pixels (drag its top edge)
 static float g_zoom = 0, g_panX = 0, g_panY = 0;          // preview: screen pixels per video pixel (0 = fit)
 static double g_tlZoom = 1, g_tlStart = 0; static int g_tlFrame = -1;   // timeline zoom and first visible frame
@@ -147,7 +162,7 @@ static bool g_dblclick = false;
 static bool g_showCode = true, g_showConsole = true; static float g_codeFrac = 0.42f;
 static float g_mx = -1, g_my = -1, g_downX = -1, g_downY = -1; static bool g_mdown = false, g_pressed = false, g_released = false, g_rclick = false;
 static float g_wheel = 0;
-static enum { DRAG_NONE, DRAG_SEEK, DRAG_SPLIT, DRAG_CON, DRAG_PAN, DRAG_TLBAR } g_drag = DRAG_NONE;
+static enum { DRAG_NONE, DRAG_SEEK, DRAG_SPLIT, DRAG_CON, DRAG_PAN, DRAG_TLBAR, DRAG_IN, DRAG_OUT, DRAG_HEAD, DRAG_QUALITY, DRAG_CONSEL, DRAG_CONBAR } g_drag = DRAG_NONE;
 static std::vector<Rect> g_titleHot;   // interactive rects in the title bar (for hit testing)
 static bool g_dirty = true;
 static HCURSOR g_cursor = nullptr;
@@ -180,16 +195,25 @@ static void timelineMenu(); static void consoleMenu(int line);
 static void clearPreviewState() { g_panX = g_panY = 0; g_tlZoom = 1; g_tlStart = 0; g_tlFrame = -1; }
 
 // ---------------------------------------------------------------- console
-static void consoleAdd(const std::string& text, color col, int errLine = 0) {
+static void consoleAdd(const std::string& text, color col, int errLine = 0, int forced = -1) {
+  ConKind kind = forced >= 0 ? (ConKind) forced : col == C_RED ? CON_ERROR : col == C_YELLOW ? CON_WARN : col == C_RUN ? CON_OK : col == C_TEXT ? CON_OUTPUT : CON_INFO;
   size_t a = 0;
   while (a <= text.size()) {
     size_t b = text.find('\n', a); if (b == std::string::npos) b = text.size();
     std::string ln = text.substr(a, b - a); if (!ln.empty() && ln.back() == '\r') ln.pop_back();
-    if (!(ln.empty() && b == text.size() && a > 0)) g_console.push_back({ ln, col, errLine });
+    if (!(ln.empty() && b == text.size() && a > 0)) {
+      // the same line again (a println in draw, say) becomes a counter instead of a flood
+      if (!g_console.empty() && kind != CON_RUN && g_console.back().text == ln && g_console.back().kind == kind && g_console.back().errLine == errLine) g_console.back().repeat++;
+      else g_console.push_back({ ln, col, errLine, kind, 1 });
+    }
     a = b + 1;
   }
-  if (g_console.size() > 5000) g_console.erase(g_console.begin(), g_console.begin() + (g_console.size() - 5000));
-  g_consoleStick = true; g_dirty = true;
+  if (g_console.size() > 5000) {
+    int drop = (int) g_console.size() - 5000;
+    g_console.erase(g_console.begin(), g_console.begin() + drop);
+    g_conSelA = g_conSelA < drop ? -1 : g_conSelA - drop; g_conSelB = g_conSelB < drop ? -1 : g_conSelB - drop;
+  }
+  g_dirty = true;   // a view scrolled up stays where it is
 }
 static void engineLog(const char* s) { consoleAdd(s, C_TEXT); }
 static void setStatus(const std::string& s, color c) { g_status = s; g_statusCol = c; g_dirty = true; }
@@ -383,7 +407,9 @@ static void onBuilt(const builder::Result& r) {
   if (!background) g_ed.setDiagnostics(diag);
   if (!r.ok) {
     char b[96]; snprintf(b, sizeof(b), "Build failed (%d error%s). Click an error to jump to its line.", errors, errors == 1 ? "" : "s");
-    consoleAdd(b, C_RED); setStatus("Build failed", C_RED); return;
+    consoleAdd(b, C_RED);
+    for (int i = (int) g_console.size() - 1; i >= 0 && g_console[i].kind != CON_RUN; i--) if (g_console[i].kind == CON_ERROR && g_console[i].errLine > 0) g_conJump = i;
+    g_showConsole = true; setStatus("Build failed", C_RED); return;
   }
   HMODULE m = LoadLibraryW(W(r.dll).c_str());
   if (!m) { consoleAdd("Could not load the built sketch DLL.", C_RED); setStatus("Load failed", C_RED); return; }
@@ -441,7 +467,11 @@ static void runSketch(AfterBuild mode) {
   if (builder::busy()) { consoleAdd("Another build is still running.", C_DIM); return; }
   g_afterBuild = mode;
   g_buildFolder = g_sketches[g_open].folder; g_buildSrcTime = mtime(g_sketches[g_open].cpp);
-  consoleAdd(std::string(mode == AfterBuild::Keep ? "Rebuilding " : "Building ") + g_sketches[g_open].name + "...", C_DIM);
+  {
+    time_t tt = time(nullptr); tm lt; localtime_s(&lt, &tt); char when[16]; strftime(when, sizeof(when), "%H:%M:%S", &lt);
+    consoleAdd(std::string(mode == AfterBuild::Keep ? "Rebuild  " : "Run  ") + g_sketches[g_open].name + "  \xC2\xB7  " + when, C_DIM, 0, CON_RUN);
+    g_consoleStick = true;
+  }
   builder::start(g_sketches[g_open].cpp, g_sketches[g_open].folder + ".build\\", g_serial++);
   setStatus("Building", C_YELLOW);
 }
@@ -464,52 +494,89 @@ static void openSketch(int idx, bool run) {
 }
 
 // ---------------------------------------------------------------- export
-static std::string findFfmpeg() {
-  char buf[MAX_PATH];
-  if (SearchPathA(nullptr, "ffmpeg.exe", nullptr, MAX_PATH, buf, nullptr)) return buf;
-  if (fileExists(g_root + "ffmpeg\\ffmpeg.exe")) return g_root + "ffmpeg\\ffmpeg.exe";
-  if (fileExists(g_root + "ffmpeg\\bin\\ffmpeg.exe")) return g_root + "ffmpeg\\bin\\ffmpeg.exe";
-  WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA("C:\\Program Files\\ffmpeg*", &fd);
-  std::string found;
-  if (h != INVALID_HANDLE_VALUE) {
-    do { std::string p = std::string("C:\\Program Files\\") + fd.cFileName + "\\bin\\ffmpeg.exe"; if (fileExists(p)) found = p; } while (FindNextFileA(h, &fd));
-    FindClose(h);
-  }
-  return found;
+static std::string g_exportPathOverride;
+static const int QUALITY[3] = { 16, 19, 23 };
+
+static void saveOptions() {
+  if (GetEnvironmentVariableW(L"SKETCHBOX_TEST", nullptr, 0) > 0) return;
+  writeFile(g_root + "export.txt", std::to_string(g_optFormat) + " " + std::to_string(g_optQuality) + " " + std::to_string(g_optEncoder));
+}
+static void loadOptions() {
+  int f = 0, q = 1, e = 0;
+  if (sscanf_s(readFile(g_root + "export.txt").c_str(), "%d %d %d", &f, &q, &e) == 3 && f >= 0 && f < 2 && q >= 0 && q < 3 && e >= 0 && e < 3) { g_optFormat = f; g_optQuality = q; g_optEncoder = e; }
 }
 
-static std::string g_exportPathOverride;
-static void exportStart() {
-  if (g_exporting || g_open < 0) return;
-  if (!g_loaded) { consoleAdd("Run the sketch first (it has to build before it can export).", C_YELLOW); return; }
-  if (g_ffmpeg.empty()) g_ffmpeg = findFfmpeg();
-  if (g_ffmpeg.empty()) { consoleAdd("ffmpeg.exe was not found. Put it on PATH or in Sketchbox\\ffmpeg\\.", C_RED); return; }
-  wchar_t file[MAX_PATH] = {};
-  std::wstring def = W(g_sketches[g_open].name + ".mp4"); wcsncpy_s(file, def.c_str(), _TRUNCATE);
-  std::wstring dir = W(g_sketches[g_open].folder);
-  OPENFILENAMEW of = {}; of.lStructSize = sizeof(of); of.hwndOwner = g_wnd;
-  of.lpstrFilter = L"MP4 video\0*.mp4\0"; of.lpstrFile = file; of.nMaxFile = MAX_PATH; of.lpstrInitialDir = dir.c_str();
-  of.lpstrDefExt = L"mp4"; of.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST; of.lpstrTitle = L"Export video";
-  if (!g_exportPathOverride.empty()) g_exPath = g_exportPathOverride;
-  else { if (!GetSaveFileNameW(&of)) return; g_exPath = U(file); }
+static void exportBegin(const std::string& path, int start, int count) {
   int w = engine::canvasWidth(), h = engine::canvasHeight();
   if (w % 2 || h % 2) { consoleAdd("Video size must be even (for example 1920x1080).", C_RED); return; }
-  exporter::Options o; o.output = g_exPath; o.ffmpeg = g_ffmpeg; o.fps = engine::frameRateValue();
+  exporter::Options o; o.output = path; o.fps = engine::frameRateValue();
+  o.hevc = g_optFormat == 0; o.quality = QUALITY[g_optQuality]; o.encoder = (exporter::Encoder) g_optEncoder;
   std::string err;
-  if (!exporter::start(w, h, o, err)) { consoleAdd("Export failed to start: " + err, C_RED); return; }
+  if (!exporter::start(w, h, o, err)) { consoleAdd("Export failed to start: " + err, C_RED); setStatus("Export failed", C_RED); return; }
+  g_exPath = path; g_exStart = start;
   g_exporting = true; g_exportCancel = false; g_playing = false;
-  g_exTotal = engine::length(); g_exFrame = 0; g_exT0 = now();
-  DWORD code = safeSeek(fnSeek, 0);
+  g_exTotal = count; g_exFrame = 0; g_exT0 = now();
+  DWORD code = safeSeek(fnSeek, start);
   if (code) sketchFailed(code);
   setStatus("Exporting", C_ACCENT);
   glSetSwapInterval(0);
   g_dirty = true;
 }
 
+
+// Ctrl+E / the Export button: open the export screen
+static void exportStart() {
+  if (g_exporting || g_open < 0 || g_exDialog) return;
+  if (!g_loaded) { consoleAdd("Run the sketch first (it has to build before it can export).", C_YELLOW); return; }
+  if (!g_exportPathOverride.empty()) { exportBegin(g_exportPathOverride, 0, engine::length()); return; }
+  int total = engine::length();
+  std::string key = g_sketches[g_open].folder + "|" + std::to_string(total);
+  if (key != g_exRangeFor) { g_exRangeFor = key; g_exIn = 0; g_exOut = total - 1; }
+  g_optPath = g_sketches[g_open].folder + g_sketches[g_open].name + ".mp4";
+  g_exNvenc = exporter::hasNvenc();
+  g_exBack = g_frame;
+  g_exDialog = true; g_playing = false; g_edFocus = false; g_toastUntil = 0; g_dirty = true;
+}
+
+static void exportClose() {
+  if (!g_exDialog) return;
+  g_exDialog = false; g_playing = false;
+  seekTo(g_exBack);
+  g_dirty = true;
+}
+
+static void exportConfirm() {
+  if (!g_exDialog || !g_loaded) return;
+  g_exDialog = false; g_playing = false; saveOptions();
+  exportBegin(g_optPath, g_exIn, g_exOut - g_exIn + 1);
+}
+
+// the preview on the export screen
+static void dlgSeek(int f) { g_playing = false; seekTo(f); g_dirty = true; }
+static void dlgPlay() {
+  if (g_playing) { g_playing = false; g_dirty = true; return; }
+  if (g_frame < g_exIn || g_frame >= g_exOut) seekTo(g_exIn);
+  g_playing = true; startPlayClock();
+}
+static void dlgSetIn(int f) { g_exIn = f; if (g_exOut < f) g_exOut = engine::length() - 1; g_dirty = true; }
+static void dlgSetOut(int f) { g_exOut = f; if (g_exIn > f) g_exIn = 0; g_dirty = true; }
+
+static void exportBrowse() {
+  wchar_t file[MAX_PATH] = {};
+  wcsncpy_s(file, W(g_optPath).c_str(), _TRUNCATE);
+  OPENFILENAMEW of = {}; of.lStructSize = sizeof(of); of.hwndOwner = g_wnd;
+  of.lpstrFilter = L"MP4 video\0*.mp4\0"; of.lpstrFile = file; of.nMaxFile = MAX_PATH;
+  of.lpstrDefExt = L"mp4"; of.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR; of.lpstrTitle = L"Export to";
+  if (GetSaveFileNameW(&of)) g_optPath = U(file);
+  g_dirty = true;
+}
+
+static int rateKey() { return (g_optEncoder * 2 + (g_optEncoder == 0 && g_exNvenc ? g_optFormat : 1)) * 100000 + engine::canvasHeight(); }
+
 static void exportStep() {
   double until = now() + 0.033;
   while (g_exporting && !g_exportCancel && g_exFrame < g_exTotal && now() < until) {
-    drawFrame(g_exFrame);
+    drawFrame(g_exStart + g_exFrame);
     if (!g_loaded) break;
     exporter::pushFrame();
     g_exFrame++;
@@ -529,6 +596,7 @@ static void exportStep() {
       char b[256]; snprintf(b, sizeof(b), "Exported %s frames in %s (%.0f fps, %.1fx real time): ", fmtInt(g_exTotal).c_str(), fmtClock(secs).c_str(),
                              g_exTotal / secs, (g_exTotal / engine::frameRateValue()) / secs);
       consoleAdd(b + g_exPath, C_RUN); setStatus("Exported", C_RUN);
+      if (secs > 0.5) { g_exRate = g_exTotal / secs; g_exRateKey = rateKey(); }
       char t[160]; snprintf(t, sizeof(t), "Exported in %s  \xC2\xB7  %.0f fps  \xC2\xB7  %.1fx real time", fmtClock(secs).c_str(), g_exTotal / secs, (g_exTotal / engine::frameRateValue()) / secs);
       g_toastText = t; g_toastPath = g_exPath; g_toastUntil = now() + 12;
     }
@@ -697,15 +765,29 @@ static void timelineMenu() {
     { L"Copy frame number", [] { copyText(std::to_string(g_frame)); } },
   });
 }
+static bool conShown(const ConsoleLine& c) {
+  return g_conFilter == 0 ? true : g_conFilter == 1 ? (c.kind == CON_ERROR || c.kind == CON_WARN) : c.kind == CON_OUTPUT;
+}
+static void conClear() { g_console.clear(); g_consoleScroll = 0; g_consoleStick = true; g_conSelA = g_conSelB = -1; g_conJump = -1; g_dirty = true; }
+// the selected lines, or everything the current filter shows
+static void conCopy() {
+  int lo = std::min(g_conSelA, g_conSelB), hi = std::max(g_conSelA, g_conSelB);
+  std::string all;
+  for (int i = 0; i < (int) g_console.size(); i++)
+    if (conShown(g_console[i]) && (g_conSelA < 0 || (i >= lo && i <= hi))) all += g_console[i].text + (g_console[i].repeat > 1 ? "  (x" + std::to_string(g_console[i].repeat) + ")" : "") + "\r\n";
+  if (!all.empty()) copyText(all);
+}
+static void conSelectAll() { g_conSelA = 0; g_conSelB = (int) g_console.size() - 1; g_dirty = true; }
 static void consoleMenu(int line) {
   bool on = line >= 0 && line < (int) g_console.size();
-  std::string text = on ? g_console[line].text : ""; int err = on ? g_console[line].errLine : 0;
+  if (on && !(line >= std::min(g_conSelA, g_conSelB) && line <= std::max(g_conSelA, g_conSelB))) g_conSelA = g_conSelB = line;
+  int err = on ? g_console[line].errLine : 0;
   popupMenu({
     { L"Go to this line in the code", [err] { editorGoToLine(err); }, err > 0 },
-    { L"Copy line", [text] { copyText(text); }, on },
-    { L"Copy all", [] { std::string all; for (auto& c : g_console) all += c.text + "\r\n"; copyText(all); }, !g_console.empty() },
+    { L"Copy\tCtrl+C", [] { conCopy(); }, !g_console.empty() },
+    { L"Select all\tCtrl+A", [] { conSelectAll(); }, !g_console.empty() },
     { nullptr },
-    { L"Clear console", [] { g_console.clear(); g_consoleScroll = 0; }, !g_console.empty() },
+    { L"Clear console", [] { conClear(); }, !g_console.empty() },
   });
 }
 static void editorMenu() {
@@ -850,8 +932,9 @@ static void drawSidebar(const Rect& r) {
 
 static void drawPreview(const Rect& area) {
   fillRect(area, C_BG);
-  float tlH = 56 * S;
-  Rect view = { area.x + 16 * S, area.y + 16 * S, area.w - 32 * S, area.h - tlH - 24 * S };
+  float tlH = g_exporting ? 92 * S : 56 * S;                         // progress takes the timeline's place while exporting
+  float doneH = !g_exporting && now() < g_toastUntil ? 46 * S : 0;   // "exported" strip above the timeline
+  Rect view = { area.x + 16 * S, area.y + 16 * S, area.w - 32 * S, area.h - tlH - doneH - 24 * S };
   float cw = (float) engine::canvasWidth(), ch = (float) engine::canvasHeight();
   float fit = std::min(view.w / cw, view.h / ch);
   bool live = g_loaded || g_exporting;
@@ -897,39 +980,55 @@ static void drawPreview(const Rect& area) {
   if (view.in(g_mx, g_my) && g_pressed) SetFocus(g_wnd);
   if (pw > view.w || ph > view.h) pr = view;   // overlays stay inside the view when zoomed in
 
-  // export overlay: progress over the live preview
-  if (g_exporting) {
-    Rect card = { pr.x + pr.w / 2 - 230 * S, pr.b() - 150 * S, 460 * S, 128 * S };
-    if (card.y < pr.y + 10 * S) card.y = pr.y + 10 * S;
-    fillRect({ card.x - 1, card.y - 1, card.w + 2, card.h + 2 }, 0x40FFFFFF, 11 * S);
-    fillRect(card, 0xEE161616, 10 * S);
-    float p = g_exTotal ? (float) g_exFrame / g_exTotal : 0;
-    double el = now() - g_exT0, fps = el > 0.2 ? g_exFrame / el : 0, left = fps > 0 ? (g_exTotal - g_exFrame) / fps : 0;
-    std::string fn = g_exPath.substr(g_exPath.find_last_of("\\/") + 1);
-    label("Exporting video", card.x + 18 * S, card.y + 24 * S, C_TEXT, F_BOLD, 15, LEFT, CENTER);
-    label(fn, card.r() - 18 * S, card.y + 24 * S, C_DIM, F_UI, 12, RIGHT, CENTER);
-    Rect bar = { card.x + 18 * S, card.y + 46 * S, card.w - 36 * S, 8 * S };
-    fillRect(bar, 0xFF22304D, 4 * S);
-    fillRect({ bar.x, bar.y, std::max(bar.h, bar.w * p), bar.h }, C_ACCENT, 4 * S);
-    char b[160];
-    snprintf(b, sizeof(b), "%d%%   \xC2\xB7   %s / %s frames   \xC2\xB7   %.0f fps   \xC2\xB7   %s left", (int) (p * 100), fmtInt(g_exFrame).c_str(), fmtInt(g_exTotal).c_str(), fps,
-             fps > 0 ? fmtClock(left).c_str() : "--");
-    label(b, card.x + 18 * S, card.y + 74 * S, C_DIM, F_UI, 12.5f, LEFT, CENTER);
-    snprintf(b, sizeof(b), "%s  \xC2\xB7  %s elapsed", exporter::usingNvenc() ? "GPU encoder (NVENC)" : "CPU encoder (x264)", fmtClock(el).c_str());
-    label(b, card.x + 18 * S, card.y + 104 * S, C_FAINT, F_UI, 12, LEFT, CENTER);
-    Rect cancel = { card.r() - 98 * S, card.y + 90 * S, 80 * S, 28 * S };
-    if (button(cancel, "Cancel", C_PANEL2, C_TEXT)) g_exportCancel = true;
-  } else if (now() < g_toastUntil) {
-    Rect card = { pr.x + pr.w / 2 - 230 * S, pr.b() - 86 * S, 460 * S, 62 * S };
-    fillRect(card, 0xEE161616, 10 * S);
-    A->noStroke(); A->fill(C_RUN); A->ellipse(card.x + 22 * S, card.y + card.h / 2, 10 * S, 10 * S);
-    label(g_toastText, card.x + 36 * S, card.y + card.h / 2, C_TEXT, F_UI, 12.5f, LEFT, CENTER);
-    Rect sh = { card.r() - 92 * S, card.y + 16 * S, 78 * S, 30 * S };
+  if (doneH > 0) {   // "exported", below the video
+    Rect strip = { area.x, area.b() - tlH - doneH, area.w, doneH };
+    fillRect(strip, 0xFF10231A);
+    fillRect({ strip.x, strip.y, strip.w, 1 }, 0xFF235C3A);
+    float cy = strip.y + strip.h / 2;
+    A->noStroke(); A->fill(C_RUN); A->ellipse(strip.x + 22 * S, cy, 9 * S, 9 * S);
+    Rect x = { strip.r() - 38 * S, cy - 14 * S, 28 * S, 28 * S }, sh = { x.x - 96 * S, cy - 14 * S, 90 * S, 28 * S };
+    A->clip(strip.x, strip.y, sh.x - strip.x - 10 * S, strip.h);
+    label(g_toastText, strip.x + 36 * S, cy, C_TEXT, F_UI, 12.5f, LEFT, CENTER);
+    A->clip(0, 0, 0, 0);
     if (button(sh, "Show file", C_PANEL2, C_TEXT)) {
       std::wstring args = L"/select,\"" + W(g_toastPath) + L"\"";
       ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
       g_toastUntil = 0;
     }
+    if (button(x, "", 0, C_DIM)) g_toastUntil = 0;
+    A->stroke(C_DIM); A->strokeWeight(1.4f * S);
+    A->line(x.x + 10 * S, x.y + 10 * S, x.r() - 10 * S, x.b() - 10 * S); A->line(x.r() - 10 * S, x.y + 10 * S, x.x + 10 * S, x.b() - 10 * S);
+    A->noStroke();
+  }
+
+  if (g_exporting) {   // progress, in place of the timeline
+    Rect panel = { area.x, area.b() - tlH, area.w, tlH };
+    fillRect(panel, C_PANEL);
+    fillRect({ panel.x, panel.y, panel.w, 1 }, C_BORDER);
+    float p = g_exTotal ? (float) g_exFrame / g_exTotal : 0;
+    double el = now() - g_exT0, fps = el > 0.2 ? g_exFrame / el : 0, left = fps > 0 ? (g_exTotal - g_exFrame) / fps : 0;
+    std::string fn = g_exPath.substr(g_exPath.find_last_of("\\/") + 1);
+    float x0 = panel.x + 16 * S, x1 = panel.r() - 16 * S;
+    Rect cancel = { x1 - 80 * S, panel.y + 30 * S, 80 * S, 32 * S };
+    float bx1 = cancel.x - 14 * S;
+    char b[160];
+    snprintf(b, sizeof(b), "%d%%", (int) (p * 100));
+    label(b, x0, panel.y + 20 * S, C_TEXT, F_BOLD, 17);
+    float nx = x0 + textW(b, F_BOLD, 17) + 10 * S;
+    std::string remain = (fps > 0 ? fmtClock(left) : std::string("--")) + " left";
+    label(remain, bx1, panel.y + 20 * S, C_TEXT, F_BOLD, 13, RIGHT, CENTER);
+    A->clip(nx, panel.y, std::max(0.f, bx1 - textW(remain, F_BOLD, 13) - 12 * S - nx), tlH);
+    label("Exporting " + fn, nx, panel.y + 21 * S, C_DIM, F_UI, 12.5f);
+    A->clip(0, 0, 0, 0);
+    Rect bar = { x0, panel.y + 40 * S, bx1 - x0, 10 * S };
+    fillRect(bar, 0xFF22304D, 5 * S);
+    fillRect({ bar.x, bar.y, std::max(bar.h, bar.w * p), bar.h }, C_ACCENT, 5 * S);
+    snprintf(b, sizeof(b), "%s / %s frames  \xC2\xB7  %.0f fps  \xC2\xB7  %s elapsed", fmtInt(g_exFrame).c_str(), fmtInt(g_exTotal).c_str(), fps, fmtClock(el).c_str());
+    float statW = textW(b, F_UI, 11.5f);
+    label(b, x0, panel.y + 70 * S, C_DIM, F_UI, 11.5f);
+    if (x0 + statW + 16 * S + textW(exporter::encoderName(), F_UI, 11.5f) < bx1) label(exporter::encoderName(), bx1, panel.y + 70 * S, C_FAINT, F_UI, 11.5f, RIGHT, CENTER);
+    if (button(cancel, "Cancel", C_PANEL2, C_TEXT)) g_exportCancel = true;
+    return;   // no timeline while exporting
   }
 
   // timeline
@@ -1025,32 +1124,299 @@ static void drawCodeHeader(const Rect& r) {
   label(b, sv.x - 12 * S, cy, C_FAINT, F_MONO, 11.5f, RIGHT, CENTER);
 }
 
+// "file.cpp(12): error C2065: 'x': undeclared identifier" reads as just the message; the line number gets its own chip
+static std::string conMessage(const ConsoleLine& c) {
+  if (c.errLine > 0) {
+    size_t p = c.text.find(": error"); if (p == std::string::npos) p = c.text.find(": warning"); if (p == std::string::npos) p = c.text.find("fatal error");
+    if (p != std::string::npos) { size_t q = c.text.find(": ", p + 2); if (q != std::string::npos) return c.text.substr(q + 2); }
+  }
+  return c.text;
+}
+// splits a line into pieces of at most n characters (UTF-8 aware), preferring to break at spaces
+static std::vector<std::string> conWrap(const std::string& t, int n) {
+  std::vector<std::string> out; size_t start = 0;
+  while (start < t.size()) {
+    size_t i = start, space = std::string::npos; int count = 0;
+    while (i < t.size() && count < n) { if (t[i] == ' ') space = i; i++; while (i < t.size() && (t[i] & 0xC0) == 0x80) i++; count++; }
+    if (i < t.size() && space != std::string::npos && space > start + (i - start) / 2) i = space + 1;
+    out.push_back(t.substr(start, i - start)); start = i;
+  }
+  if (out.empty()) out.push_back("");
+  return out;
+}
+
 static void drawConsole(const Rect& r) {
   fillRect(r, 0xFF0B111E);
   fillRect({ r.x, r.y, r.w, 1 }, C_BORDER);
-  Rect head = { r.x, r.y, r.w, 26 * S };
-  label("CONSOLE", r.x + 14 * S, head.y + head.h / 2, C_DIM, F_BOLD, 11, LEFT, CENTER);
-  Rect clr = { r.r() - 64 * S, head.y + 3 * S, 54 * S, 20 * S };
-  if (button(clr, "Clear", 0, C_DIM, 4)) { g_console.clear(); g_consoleScroll = 0; }
-  float lh = 17 * S, top = head.b(), h = r.b() - top - 4 * S;
-  float content = g_console.size() * lh;
-  float maxScroll = std::max(0.f, content - h);
-  if (r.in(g_mx, g_my) && g_wheel != 0) { g_consoleScroll -= g_wheel * lh * 3; g_consoleStick = g_consoleScroll >= maxScroll; }
+  int errors = 0, warnings = 0;
+  for (auto& c : g_console) { if (c.kind == CON_ERROR) errors++; else if (c.kind == CON_WARN) warnings++; }
+  if (g_pressed) g_conFocus = r.in(g_mx, g_my);
+
+  // header: filters on the left, actions on the right
+  Rect head = { r.x, r.y, r.w, 30 * S };
+  float hx = r.x + 12 * S, hy = head.y + head.h / 2;
+  auto tab = [&](const std::string& text, int id, color dot) {
+    float w = textW(text, F_BOLD, 11.5f) + 20 * S + (dot ? 12 * S : 0);
+    Rect t = { hx, head.y + 4 * S, w, 22 * S };
+    if (button(t, "", g_showConsole && g_conFilter == id ? C_PANEL2 : 0, C_TEXT, 11)) { g_conFilter = id; g_showConsole = true; g_consoleStick = true; }
+    if (dot) { A->noStroke(); A->fill(dot); A->ellipse(t.x + 13 * S, hy, 7 * S, 7 * S); }
+    label(text, t.x + w - 10 * S, hy, g_showConsole && g_conFilter == id ? C_TEXT : C_DIM, F_BOLD, 11.5f, RIGHT, CENTER);
+    hx += w + 4 * S;
+  };
+  tab("All", 0, 0);
+  tab(errors + warnings ? "Problems  " + std::to_string(errors + warnings) : "Problems", 1, errors ? C_RED : warnings ? C_YELLOW : 0);
+  tab("Sketch output", 2, 0);
+
+  Rect fold = { r.r() - 34 * S, head.y + 4 * S, 24 * S, 22 * S };
+  if (button(fold, "", 0, C_DIM, 4)) g_showConsole = !g_showConsole;
+  A->noStroke(); A->fill(C_DIM);
+  float fx = fold.x + fold.w / 2;
+  if (g_showConsole) A->triangle(fx - 5 * S, hy - 2 * S, fx + 5 * S, hy - 2 * S, fx, hy + 4 * S);
+  else A->triangle(fx - 5 * S, hy + 3 * S, fx + 5 * S, hy + 3 * S, fx, hy - 3 * S);
+  Rect clr = { fold.x - 56 * S, fold.y, 50 * S, 22 * S }, cpy = { clr.x - 104 * S, fold.y, 100 * S, 22 * S };
+  if (button(clr, "", 0, C_DIM, 4)) conClear();
+  label("Clear", clr.x + clr.w / 2, hy, C_DIM, F_BOLD, 11.5f, CENTER, CENTER);
+  if (button(cpy, "", 0, C_DIM, 4)) later([] { conCopy(); });
+  label(g_conSelA >= 0 ? "Copy selected" : "Copy all", cpy.x + cpy.w / 2, hy, C_DIM, F_BOLD, 11.5f, CENTER, CENTER);
+  if (!g_showConsole) return;
+
+  const float lh = 18 * S, pad = 3 * S;
+  Rect body = { r.x, head.b(), r.w, r.b() - head.b() };
+  float charW = textW("0000000000", F_MONO, 12) / 10;
+  struct Row { int line; std::vector<std::string> parts; float y, h; };
+  std::vector<Row> rows; float content = 4 * S;
+  for (int i = 0; i < (int) g_console.size(); i++) {
+    const ConsoleLine& c = g_console[i];
+    if (!conShown(c)) continue;
+    float right = (c.errLine > 0 ? 76 * S : 0) + (c.repeat > 1 ? 56 * S : 0) + 18 * S;
+    Row row = { i, {}, content, 0 };
+    if (c.kind == CON_RUN) { row.parts = { c.text }; row.h = 24 * S; }
+    else { row.parts = conWrap(conMessage(c), std::max(20, (int) ((r.w - 34 * S - right) / charW))); row.h = row.parts.size() * lh + pad; }
+    content += row.h; rows.push_back(std::move(row));
+  }
+  content += 4 * S;
+  float maxScroll = std::max(0.f, content - body.h);
+  if (body.in(g_mx, g_my) && g_wheel != 0) { g_consoleScroll -= g_wheel * lh * 3; g_consoleStick = g_consoleScroll >= maxScroll; }
+  if (g_conJump >= 0) {
+    for (auto& row : rows) if (row.line == g_conJump) { g_consoleScroll = row.y - 4 * S; g_consoleStick = false; }
+    g_conJump = -1;
+  }
+  Rect bar = { r.r() - 10 * S, body.y, 10 * S, body.h };
+  if (maxScroll > 0 && g_pressed && bar.in(g_mx, g_my)) g_drag = DRAG_CONBAR;
+  if (g_drag == DRAG_CONBAR) { g_consoleScroll = (g_my - body.y) / body.h * content - body.h / 2; g_consoleStick = g_consoleScroll >= maxScroll; }
+  if (g_drag == DRAG_CONSEL) {   // dragging past an edge scrolls
+    if (g_my < body.y) { g_consoleScroll -= lh; g_consoleStick = false; }
+    else if (g_my > body.b()) g_consoleScroll += lh;
+  }
   if (g_consoleStick) g_consoleScroll = maxScroll;
   g_consoleScroll = std::max(0.f, std::min(g_consoleScroll, maxScroll));
-  A->clip(r.x, top, r.w, h);
-  int first = (int) (g_consoleScroll / lh);
-  for (int i = first; i < (int) g_console.size(); i++) {
-    float y = top + i * lh - g_consoleScroll;
-    if (y > top + h) break;
-    const ConsoleLine& c = g_console[i];
-    Rect lr = { r.x, y, r.w, lh };
-    if (g_rclick && lr.in(g_mx, g_my) && g_my >= top) later([i] { consoleMenu(i); });
-    if (c.errLine > 0 && lr.in(g_mx, g_my)) { fillRect(lr, 0x10FFFFFF); g_cursor = LoadCursor(nullptr, IDC_HAND); if (clicked(lr)) { int L = c.errLine; later([L] { editorGoToLine(L); }); } }
-    label(c.text, r.x + 14 * S, y + lh / 2, c.col, F_MONO, 12, LEFT, CENTER);
+  if (g_drag == DRAG_NONE && g_consoleScroll >= maxScroll - 1) g_consoleStick = true;   // at the bottom: keep following
+
+  int lo =std::min(g_conSelA, g_conSelB), hi = std::max(g_conSelA, g_conSelB);
+  A->clip(body.x, body.y, body.w, body.h);
+  if (rows.empty()) label(g_conFilter == 1 ? "No problems." : g_conFilter == 2 ? "Nothing printed yet. Use println() in a sketch." : "Empty.", r.x + 14 * S, body.y + 16 * S, C_FAINT, F_UI, 12);
+  for (auto& row : rows) {
+    float y = body.y + row.y - g_consoleScroll;
+    if (y > body.b()) break;
+    if (y + row.h < body.y) continue;
+    const ConsoleLine& c = g_console[row.line];
+    Rect lr = { r.x, y, r.w - 10 * S, row.h };
+    bool over = lr.in(g_mx, g_my) && body.in(g_mx, g_my);
+    if (c.kind == CON_ERROR) fillRect(lr, 0x22F85149); else if (c.kind == CON_WARN) fillRect(lr, 0x1CE3B341);
+    if (g_conSelA >= 0 && row.line >= lo && row.line <= hi) fillRect(lr, 0x554F8CFF);
+    else if (over && g_drag == DRAG_NONE) fillRect(lr, 0x0CFFFFFF);
+    if (over && g_pressed && g_mx < bar.x) {
+      if (GetKeyState(VK_SHIFT) >= 0 || g_conSelA < 0) g_conSelA = row.line;
+      g_conSelB = row.line; g_drag = DRAG_CONSEL;
+    }
+    if (g_drag == DRAG_CONSEL && g_my >= y && g_my < y + row.h) g_conSelB = row.line;
+    if (over && g_rclick) { int i = row.line; later([i] { consoleMenu(i); }); }
+    float my = y + (row.h) / 2;
+    if (c.kind == CON_RUN) {
+      float tw = textW(c.text, F_BOLD, 11);
+      fillRect({ r.x + 14 * S, my, 14 * S, 1 }, C_BORDER);
+      label(c.text, r.x + 36 * S, my, C_DIM, F_BOLD, 11);
+      fillRect({ r.x + 46 * S + tw, my, std::max(0.f, r.w - 66 * S - tw), 1 }, C_BORDER);
+      continue;
+    }
+    float ix = r.x + 15 * S, iy = y + lh / 2 + pad / 2;
+    A->noStroke();
+    if (c.kind == CON_ERROR) { A->fill(C_RED); A->ellipse(ix, iy, 9 * S, 9 * S); }
+    else if (c.kind == CON_WARN) { A->fill(C_YELLOW); A->triangle(ix, iy - 5 * S, ix + 5.5f * S, iy + 4 * S, ix - 5.5f * S, iy + 4 * S); }
+    else if (c.kind == CON_OK) { A->fill(C_RUN); A->ellipse(ix, iy, 7 * S, 7 * S); }
+    color col = c.kind == CON_ERROR ? 0xFFFFA8A2 : c.kind == CON_WARN ? 0xFFF2D38A : c.col;
+    for (size_t k = 0; k < row.parts.size(); k++) label(row.parts[k], r.x + 28 * S, iy + k * lh, col, F_MONO, 12);
+    float rx = r.r() - 18 * S;
+    if (c.errLine > 0) {
+      Rect chip = { rx - 68 * S, iy - 9 * S, 68 * S, 18 * S };
+      int L = c.errLine;
+      if (button(chip, "", C_PANEL2, C_TEXT, 9)) later([L] { editorGoToLine(L); });
+      label("line " + std::to_string(L), chip.x + chip.w / 2, iy, C_TEXT, F_BOLD, 11, CENTER, CENTER);
+      rx = chip.x - 8 * S;
+    }
+    if (c.repeat > 1) label("\xC3\x97" + fmtInt(c.repeat), rx, iy, C_DIM, F_BOLD, 11, RIGHT, CENTER);
+    // a plain click on a problem jumps to it (a drag only selects)
+    if (c.errLine > 0 && over && clicked(lr) && g_conSelA == g_conSelB && std::fabs(g_mx - g_downX) < 4 * S) { int L = c.errLine; later([L] { editorGoToLine(L); }); }
   }
   A->clip(0, 0, 0, 0);
-  if (g_rclick && r.in(g_mx, g_my) && g_my >= top + content - g_consoleScroll) later([] { consoleMenu(-1); });
+  if (maxScroll > 0) {
+    float th = std::max(24 * S, body.h * body.h / content), ty = body.y + (body.h - th) * (g_consoleScroll / maxScroll);
+    fillRect({ r.r() - 7 * S, ty, 4 * S, th }, bar.in(g_mx, g_my) || g_drag == DRAG_CONBAR ? 0xFF6B7896 : 0xFF39445F, 2 * S);
+  }
+  if (!g_consoleStick && maxScroll > 0) {
+    Rect latest = { r.x + r.w / 2 - 62 * S, r.b() - 30 * S, 124 * S, 22 * S };
+    if (button(latest, "", C_ACCENT, 0xFFFFFFFF, 11)) g_consoleStick = true;
+    label("Jump to latest", latest.x + latest.w / 2, latest.y + latest.h / 2, 0xFFFFFFFF, F_BOLD, 11.5f, CENTER, CENTER);
+  }
+  if (g_rclick && body.in(g_mx, g_my) && g_my >= body.y + content - g_consoleScroll) later([] { consoleMenu(-1); });
+}
+
+static std::string fmtTime(int frame) {
+  double t = frame / (double) engine::frameRateValue(); int m = (int) (t / 60);
+  char b[32]; snprintf(b, sizeof(b), "%d:%05.2f", m, t - m * 60);
+  return b;
+}
+static void heading(const char* text, float x, float y) { label(text, x, y, C_DIM, F_BOLD, 11); }
+
+// a choice shown as a card: radio dot, name, one line about it
+static bool card(const Rect& r, const char* name, const char* about, bool on, bool enabled) {
+  bool clickedIt = button(r, "", 0, 0, 8, enabled);
+  fillRect(r, on ? 0xFF4F8CFF : 0xFF27324C, 8 * S);
+  fillRect({ r.x + 1.5f * S, r.y + 1.5f * S, r.w - 3 * S, r.h - 3 * S }, on ? 0xFF1B2A4D : enabled && hovered(r) ? 0xFF1C2740 : 0xFF161F35, 7 * S);
+  float cx = r.x + 17 * S, cy = r.y + r.h / 2;
+  A->noStroke(); A->fill(on ? 0xFF4F8CFF : 0xFF3A4663); A->ellipse(cx, cy, 14 * S, 14 * S);
+  A->fill(on ? 0xFF1B2A4D : 0xFF161F35); A->ellipse(cx, cy, 10 * S, 10 * S);
+  if (on) { A->fill(0xFF4F8CFF); A->ellipse(cx, cy, 6 * S, 6 * S); }
+  label(name, r.x + 33 * S, r.y + 15 * S, enabled ? C_TEXT : C_FAINT, F_BOLD, 13);
+  label(about, r.x + 33 * S, r.y + 31 * S, enabled ? C_DIM : C_FAINT, F_UI, 11);
+  return clickedIt;
+}
+
+static void drawExportDialog() {
+  int total = engine::length(); float fps = engine::frameRateValue();
+  g_exOut = std::max(0, std::min(g_exOut, total - 1)); g_exIn = std::max(0, std::min(g_exIn, g_exOut));
+  fillRect({ 0, 40 * S, (float) g_W, g_H - 40 * S }, 0xD0050810);
+  float W = std::min(1040 * S, g_W - 40 * S), H = std::min(640 * S, g_H - 52 * S);
+  Rect c = { std::floor((g_W - W) / 2), std::floor(40 * S + (g_H - 40 * S - H) / 2), W, H };
+  fillRect({ c.x - 1, c.y - 1, c.w + 2, c.h + 2 }, 0xFF27324C, 15 * S);
+  fillRect(c, 0xFF111829, 14 * S);
+  const float pad = 20 * S, sideW = 286 * S;
+  label("Export video", c.x + pad, c.y + 27 * S, C_TEXT, F_BOLD, 17);
+  char b[200];
+  snprintf(b, sizeof(b), "%s  \xC2\xB7  %d x %d  \xC2\xB7  %g fps", g_sketches[g_open].name.c_str(), engine::canvasWidth(), engine::canvasHeight(), fps);
+  label(b, c.x + pad + textW("Export video", F_BOLD, 17) + 14 * S, c.y + 28 * S, C_DIM, F_UI, 12);
+  Rect close = { c.r() - 42 * S, c.y + 12 * S, 30 * S, 30 * S };
+  if (button(close, "", 0, C_DIM)) later([] { exportClose(); });
+  A->stroke(C_DIM); A->strokeWeight(1.5f * S);
+  A->line(close.x + 10 * S, close.y + 10 * S, close.r() - 10 * S, close.b() - 10 * S); A->line(close.r() - 10 * S, close.y + 10 * S, close.x + 10 * S, close.b() - 10 * S);
+  A->noStroke();
+
+  // ---- left: preview, range, transport
+  float lx = c.x + pad, lw = c.w - sideW - pad * 3;
+  Rect view = { lx, c.y + 52 * S, lw, c.h - 52 * S - 126 * S };
+  fillRect(view, 0xFF05070D, 10 * S);
+  float cw = (float) engine::canvasWidth(), ch = (float) engine::canvasHeight();
+  float sc = std::min((view.w - 12 * S) / cw, (view.h - 12 * S) / ch);
+  float pw = std::floor(cw * sc), ph = std::floor(ch * sc), px = std::floor(view.x + (view.w - pw) / 2), py = std::floor(view.y + (view.h - ph) / 2);
+  if (g_canvasFresh) { engine::updateCanvasMips(); g_canvasFresh = false; }
+  engine::drawCanvas(px, py, px + pw, py + ph);
+  if (button(view, "", 0, 0, 10)) later([] { dlgPlay(); });
+
+  Rect tr = { lx + 8 * S, view.b() + 16 * S, lw - 16 * S, 36 * S };
+  float span = (float) std::max(1, total - 1);
+  auto X = [&](int f) { return tr.x + tr.w * f / span; };
+  float xi = X(g_exIn), xo = X(g_exOut), xh = X(g_frame);
+  fillRect(tr, 0xFF1A2338, 6 * S);
+  fillRect({ xi, tr.y, std::max(1.f, xo - xi), tr.h }, 0xFF24427E);
+  fillRect({ xi, tr.y, std::max(1.f, xo - xi), 2 * S }, C_ACCENT); fillRect({ xi, tr.b() - 2 * S, std::max(1.f, xo - xi), 2 * S }, C_ACCENT);
+  double step = 1; const double steps[] = { 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800 };
+  for (double s2 : steps) { step = s2; if (s2 * fps / span * tr.w >= 56 * S) break; }
+  for (int k = 1; k * step * fps < span; k++) fillRect({ X((int) (k * step * fps)), tr.b() - 9 * S, 1, 7 * S }, 0x50FFFFFF);
+  Rect hi = { xi - 9 * S, tr.y - 3 * S, 11 * S, tr.h + 6 * S }, ho = { xo - 2 * S, tr.y - 3 * S, 11 * S, tr.h + 6 * S };
+  Rect grab = { tr.x - 10 * S, tr.y - 8 * S, tr.w + 20 * S, tr.h + 16 * S };
+  if (g_pressed && grab.in(g_mx, g_my)) g_drag = hi.in(g_mx, g_my) ? DRAG_IN : ho.in(g_mx, g_my) ? DRAG_OUT : DRAG_HEAD;
+  if (g_drag == DRAG_IN || g_drag == DRAG_OUT || g_drag == DRAG_HEAD) {
+    int f = std::max(0, std::min((int) std::lround((g_mx - tr.x) / tr.w * span), total - 1));
+    if (g_drag == DRAG_IN) { f = std::min(f, g_exOut); g_exIn = f; }
+    else if (g_drag == DRAG_OUT) { f = std::max(f, g_exIn); g_exOut = f; }
+    if (f != g_frame || g_playing) later([f] { dlgSeek(f); });
+  }
+  for (const Rect* h : { &hi, &ho }) {
+    fillRect(*h, C_ACCENT, 4 * S);
+    fillRect({ h->x + h->w / 2 - 0.75f * S, h->y + 13 * S, 1.5f * S, h->h - 26 * S }, 0xFFFFFFFF);
+  }
+  fillRect({ xh - S, tr.y - 6 * S, 2 * S, tr.h + 12 * S }, 0xFFFFFFFF);
+  A->noStroke(); A->fill(0xFFFFFFFF); A->ellipse(xh, tr.y - 6 * S, 9 * S, 9 * S);
+  if (hi.in(g_mx, g_my) || ho.in(g_mx, g_my) || g_drag == DRAG_IN || g_drag == DRAG_OUT) g_cursor = LoadCursor(nullptr, IDC_SIZEWE);
+
+  float ry = tr.b() + 30 * S;
+  Rect pp = { lx, ry - 17 * S, 34 * S, 34 * S };
+  if (button(pp, "", C_PANEL2, C_TEXT, 17)) later([] { dlgPlay(); });
+  if (g_playing) iconPause(pp.x + pp.w / 2, pp.y + pp.h / 2, 13 * S, C_TEXT); else iconPlay(pp.x + pp.w / 2 + S, pp.y + pp.h / 2, 13 * S, C_TEXT);
+  label(fmtTime(g_frame), pp.r() + 10 * S, ry, C_TEXT, F_MONO, 13);
+  Rect all = { lx + lw - 58 * S, ry - 14 * S, 58 * S, 28 * S }, so = { all.x - 82 * S, all.y, 76 * S, 28 * S }, si = { so.x - 88 * S, all.y, 82 * S, 28 * S };
+  if (button(si, "[ Start", C_PANEL2, C_TEXT)) dlgSetIn(g_frame);
+  if (button(so, "End ]", C_PANEL2, C_TEXT)) dlgSetOut(g_frame);
+  if (button(all, "All", g_exIn == 0 && g_exOut == total - 1 ? 0xFF24427E : C_PANEL2, C_TEXT)) { g_exIn = 0; g_exOut = total - 1; }
+  int count = g_exOut - g_exIn + 1;
+  snprintf(b, sizeof(b), "%s  \xE2\x80\x93  %s", fmtTime(g_exIn).c_str(), fmtTime(g_exOut + 1).c_str());
+  float mid = (pp.r() + 80 * S + si.x) / 2;
+  if (si.x - pp.r() > 240 * S) { label(b, mid, ry - 8 * S, C_TEXT, F_UI, 12, CENTER, CENTER); label("Space play  \xC2\xB7  I / O set start and end", mid, ry + 9 * S, C_FAINT, F_UI, 10.5f, CENTER, CENTER); }
+
+  // ---- right: settings
+  float x = c.r() - pad - sideW, y = c.y + 62 * S;
+  bool nv = g_optEncoder == 0 && g_exNvenc;
+  heading("FORMAT", x, y);
+  if (card({ x, y + 11 * S, sideW, 44 * S }, "HEVC (H.265)", "Fastest export, smallest file", nv && g_optFormat == 0, nv)) g_optFormat = 0;
+  if (card({ x, y + 61 * S, sideW, 44 * S }, "H.264", nv ? "Plays and edits everywhere" : "The only choice with this encoder", !nv || g_optFormat == 1, true)) g_optFormat = 1;
+  y += 128 * S;
+  heading("QUALITY", x, y);
+  static const char* qn[] = { "Smaller file", "High", "Best" };
+  int pos = 2 - g_optQuality;
+  label(qn[pos], x + sideW, y, C_ACCENT, F_BOLD, 12, RIGHT, CENTER);
+  Rect sl = { x + 8 * S, y + 18 * S, sideW - 16 * S, 6 * S };
+  Rect slGrab = { x, sl.y - 10 * S, sideW, 26 * S };
+  if (g_pressed && slGrab.in(g_mx, g_my)) g_drag = DRAG_QUALITY;
+  if (g_drag == DRAG_QUALITY) g_optQuality = 2 - std::max(0, std::min(2, (int) std::lround((g_mx - sl.x) / sl.w * 2)));
+  if (slGrab.in(g_mx, g_my)) g_cursor = LoadCursor(nullptr, IDC_HAND);
+  float kx = sl.x + sl.w * (2 - g_optQuality) / 2;
+  fillRect(sl, 0xFF27324C, 3 * S); fillRect({ sl.x, sl.y, kx - sl.x, sl.h }, C_ACCENT, 3 * S);
+  A->noStroke(); A->fill(0xFF51607F); for (int i = 0; i < 3; i++) A->ellipse(sl.x + sl.w * i / 2, sl.y + sl.h / 2, 4 * S, 4 * S);
+  A->fill(0xFFFFFFFF); A->ellipse(kx, sl.y + sl.h / 2, 15 * S, 15 * S);
+  y += 54 * S;
+  heading("ENCODER", x, y);
+  static const char* en[] = { "Automatic", "Windows", "CPU only" };
+  Rect drop = { x, y + 11 * S, sideW, 32 * S };
+  if (button(drop, "", C_PANEL2, C_TEXT, 8)) later([] {
+    popupMenu({ { L"Automatic (fastest)", [] { g_optEncoder = 0; }, true, g_optEncoder == 0 }, { L"Windows encoder", [] { g_optEncoder = 1; }, true, g_optEncoder == 1 },
+                { L"CPU only", [] { g_optEncoder = 2; }, true, g_optEncoder == 2 } });
+  });
+  label(en[g_optEncoder], drop.x + 12 * S, drop.y + drop.h / 2, C_TEXT, F_BOLD, 12.5f);
+  label(g_optEncoder == 0 ? (g_exNvenc ? "NVIDIA GPU" : "no NVIDIA GPU found") : g_optEncoder == 1 ? "slower" : "slower, works anywhere", drop.r() - 28 * S, drop.y + drop.h / 2, C_DIM, F_UI, 11, RIGHT, CENTER);
+  A->noStroke(); A->fill(C_DIM); A->triangle(drop.r() - 18 * S, drop.y + 14 * S, drop.r() - 10 * S, drop.y + 14 * S, drop.r() - 14 * S, drop.y + 19 * S);
+  y += 62 * S;
+  heading("SAVE AS", x, y);
+  Rect file = { x, y + 11 * S, sideW, 44 * S };
+  if (button(file, "", C_PANEL2, C_TEXT, 8)) later([] { exportBrowse(); });
+  size_t slash = g_optPath.find_last_of("\\/");
+  std::string name = g_optPath.substr(slash + 1), dir = g_optPath.substr(0, slash + 1);
+  A->clip(file.x, file.y, file.w - 8 * S, file.h);
+  label(name, file.x + 12 * S, file.y + 15 * S, C_TEXT, F_BOLD, 12.5f);
+  if (textW(dir, F_UI, 10.5f) > file.w - 24 * S) {
+    while (dir.size() > 4 && textW("..." + dir, F_UI, 10.5f) > file.w - 24 * S) { size_t k = 1; while (k < dir.size() && (dir[k] & 0xC0) == 0x80) k++; dir.erase(0, k); }
+    dir = "..." + dir;
+  }
+  label(dir, file.x + 12 * S, file.y + 31 * S, C_DIM, F_UI, 10.5f);
+  A->clip(0, 0, 0, 0);
+  bool exists = fileExists(g_optPath);
+  if (exists) label("Replaces the existing file", x, file.b() + 12 * S, C_YELLOW, F_UI, 11);
+
+  Rect ok = { x, c.b() - pad - 42 * S, sideW, 42 * S };
+  std::string sum = fmtTime(count) + "  \xC2\xB7  " + fmtInt(count) + (count == 1 ? " frame" : " frames");
+  if (g_exRate > 0 && g_exRateKey == rateKey()) { int secs = std::max(1, (int) std::lround(count / g_exRate)); sum += "  \xC2\xB7  about " + (secs < 60 ? std::to_string(secs) + " s" : fmtClock(secs)); }
+  label(sum, x + sideW / 2, ok.y - 13 * S, C_DIM, F_UI, 11.5f, CENTER, CENTER);
+  if (button(ok, "", C_ACCENT, 0xFFFFFFFF, 9)) later([] { exportConfirm(); });
+  label(g_exIn == 0 && g_exOut == total - 1 ? "Export" : "Export selection", ok.x + ok.w / 2, ok.y + ok.h / 2, 0xFFFFFFFF, F_BOLD, 14, CENTER, CENTER);
 }
 
 static void render() {
@@ -1061,8 +1427,12 @@ static void render() {
   g_cursor = nullptr;
   engine::saveStyle();
   engine::targetWindow(g_W, g_H);
+  // while the export screen is up nothing behind it reacts (the window's own buttons still do)
+  float mx = g_mx, my = g_my; bool pressed = g_pressed, released = g_released, rclick = g_rclick; float wheel = g_wheel;
+  bool modal = g_exDialog && !(my >= 0 && my < 40 * S && mx > g_W - 150 * S);
+  if (modal) { g_mx = g_my = -1; g_pressed = g_released = g_rclick = false; g_wheel = 0; }
   A->background(C_BG);
-  float titleH = 40 * S, sideW = 220 * S, conH = g_showConsole ? std::max(26 * S, std::min(g_conH * S, g_H - titleH - 220 * S)) : 0;
+  float titleH = 40 * S, sideW = 220 * S, conH = g_showConsole ? std::max(90 * S, std::min(g_conH * S, g_H - titleH - 220 * S)) : 30 * S;
   float bodyY = titleH, bodyH = g_H - titleH - conH;
   float restX = sideW, restW = g_W - sideW;
   float codeW = g_showCode ? std::max(260 * S, std::min(restW - 300 * S, restW * g_codeFrac)) : 0;
@@ -1075,7 +1445,7 @@ static void render() {
   if (g_showConsole) {   // drag the console's top edge
     Rect grip = { restX, con.y - 3 * S, restW, 7 * S };
     if (g_pressed && grip.in(g_mx, g_my)) g_drag = DRAG_CON;
-    if (g_drag == DRAG_CON) g_conH = std::max(26.f, (g_H - g_my) / S);
+    if (g_drag == DRAG_CON) g_conH = std::max(90.f, (g_H - g_my) / S);
   }
   drawSidebar(side);
   drawPreview(prev);
@@ -1087,9 +1457,9 @@ static void render() {
     if (g_pressed && split.in(g_mx, g_my)) g_drag = DRAG_SPLIT;
     if (g_drag == DRAG_SPLIT) g_codeFrac = std::max(0.15f, std::min(0.8f, (restX + restW - g_mx) / restW));
   }
-  if (g_showConsole) {
+  {
     drawConsole(con);
-    if (g_drag == DRAG_CON || (g_drag == DRAG_NONE && Rect{ restX, con.y - 3 * S, restW, 7 * S }.in(g_mx, g_my))) {
+    if (g_showConsole && (g_drag == DRAG_CON || (g_drag == DRAG_NONE && Rect{ restX, con.y - 3 * S, restW, 7 * S }.in(g_mx, g_my)))) {
       g_cursor = LoadCursor(nullptr, IDC_SIZENS); fillRect({ con.x, con.y - 1, con.w, 2 * S }, C_ACCENT);
     }
   }
@@ -1100,6 +1470,8 @@ static void render() {
     if (g_ed.contains(g_mx, g_my) && g_drag == DRAG_NONE) g_cursor = g_ed.cursorAt(g_mx, g_my, GetKeyState(VK_CONTROL) < 0);
   } else g_ed.draw(-10000, -10000, 0, 0, false);
   drawTitleBar(titleH);
+  if (modal) { g_mx = mx; g_my = my; g_pressed = pressed; g_released = released; g_rclick = rclick; g_wheel = wheel; g_cursor = nullptr; }
+  if (g_exDialog) drawExportDialog();
   engine::flushNow();
   engine::targetCanvas();
   engine::restoreStyle();
@@ -1167,6 +1539,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
       g_mdown = true; g_pressed = true; SetCapture(h);
       if (g_rename >= 0) renameCommit();
       g_dblclick = m == WM_LBUTTONDBLCLK;
+      if (g_exDialog) { render(); g_pressed = false; g_dblclick = false; return 0; }
       if (g_showCode && g_ed.contains(g_mx, g_my)) { g_edFocus = true; g_ed.mouseDown(g_mx, g_my, GetKeyState(VK_SHIFT) < 0, GetKeyState(VK_CONTROL) < 0); }
       else if (!g_codeHeadRect.in(g_mx, g_my)) g_edFocus = false;
       render(); g_pressed = false; g_dblclick = false; return 0;
@@ -1179,24 +1552,27 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONDOWN:
       g_mx = (float) GET_X_LPARAM(lp); g_my = (float) GET_Y_LPARAM(lp);
       if (g_rename >= 0) renameCommit();
-      if (g_showCode && g_ed.contains(g_mx, g_my)) { g_edFocus = true; g_ed.rightClick(g_mx, g_my); }
+      if (!g_exDialog && g_showCode && g_ed.contains(g_mx, g_my)) { g_edFocus = true; g_ed.rightClick(g_mx, g_my); }
       render(); return 0;
     case WM_RBUTTONUP:
       g_mx = (float) GET_X_LPARAM(lp); g_my = (float) GET_Y_LPARAM(lp); g_rclick = true;
-      if (g_showCode && g_ed.contains(g_mx, g_my)) later([] { editorMenu(); });
+      if (!g_exDialog && g_showCode && g_ed.contains(g_mx, g_my)) later([] { editorMenu(); });
       render(); g_rclick = false; return 0;
     case WM_MOUSEWHEEL: {
+      if (g_exDialog) return 0;
       POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) }; ScreenToClient(h, &pt);
       g_mx = (float) pt.x; g_my = (float) pt.y;
       if (g_showCode && g_ed.contains(g_mx, g_my)) { g_ed.wheel(GET_WHEEL_DELTA_WPARAM(wp) / 120.0f, GetKeyState(VK_SHIFT) < 0); render(); return 0; }
       g_wheel = GET_WHEEL_DELTA_WPARAM(wp) / 120.0f; render(); g_wheel = 0; return 0;
     }
     case WM_MOUSEHWHEEL: {
+      if (g_exDialog) return 0;
       POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) }; ScreenToClient(h, &pt);
       if (g_showCode && g_ed.contains((float) pt.x, (float) pt.y)) { g_ed.wheel(-GET_WHEEL_DELTA_WPARAM(wp) / 120.0f, true); render(); }
       return 0;
     }
     case WM_CHAR: {
+      if (g_exDialog) return 0;
       static uint32_t hi = 0;
       uint32_t c = (uint32_t) wp;
       if (c >= 0xD800 && c < 0xDC00) { hi = c; return 0; }
@@ -1212,6 +1588,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_SYSKEYDOWN:
+      if (g_exDialog) break;
       if (g_edFocus && g_showCode && g_ed.key((int) wp, GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0, true)) { render(); return 0; }
       break;
     case WM_KEYUP:
@@ -1219,7 +1596,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_KEYDOWN: {
       bool ctrl = GetKeyState(VK_CONTROL) < 0;
+      if (g_exDialog) {
+        int second = GetKeyState(VK_SHIFT) < 0 ? (int) (engine::frameRateValue() + 0.5f) : 1;
+        if (wp == VK_ESCAPE) exportClose();
+        else if (wp == VK_RETURN) exportConfirm();
+        else if (wp == VK_SPACE) dlgPlay();
+        else if (wp == 'I') dlgSetIn(g_frame);
+        else if (wp == 'O') dlgSetOut(g_frame);
+        else if (wp == VK_LEFT) dlgSeek(g_frame - second);
+        else if (wp == VK_RIGHT) dlgSeek(g_frame + second);
+        else if (wp == VK_HOME) dlgSeek(g_exIn);
+        else if (wp == VK_END) dlgSeek(g_exOut);
+        render(); return 0;
+      }
       if (g_rename >= 0) return 0;                       // the name box gets the keys through WM_CHAR
+      if (g_conFocus && ctrl && (wp == 'C' || wp == 'A')) { if (wp == 'C') conCopy(); else conSelectAll(); render(); return 0; }
+      if (g_conFocus && wp == VK_ESCAPE && g_conSelA >= 0 && !g_exporting) { g_conSelA = g_conSelB = -1; render(); return 0; }
       if (ctrl && (wp == '0' || wp == VK_NUMPAD0)) setZoom(0);
       else if (ctrl && (wp == '1' || wp == VK_NUMPAD1)) setZoom(1);
       else if (wp == VK_F2 && g_open >= 0 && !g_exporting) renameStart(g_open);
@@ -1248,6 +1640,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         case CMD_RUN: runSketch(AfterBuild::Restart); break;
         case CMD_SAVE: saveEditor(); if (g_loaded) runSketch(AfterBuild::Keep); break;
         case CMD_EXPORT: exportStart(); break;
+        case 7 /* test hook: press the Export button of the options screen */: exportConfirm(); break;
         case CMD_NEW: newSketch(); break;
         case 6 /* test hook: export without the dialog */: g_exportPathOverride = g_root + "build\\ui_export_test.mp4"; exportStart(); g_exportPathOverride.clear(); break;
       }
@@ -1318,6 +1711,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
   glSetSwapInterval(1);
   g_ed.init(A, F_CODE, F_UI, g_root + "include\\sketchbox.h");
   g_ed.setScale(S);
+  loadOptions();
   scanSketches();
   consoleAdd("Sketchbox ready. Sketches folder: " + g_sketchDir, C_DIM);
   if (quiet) { ShowWindow(g_wnd, SW_SHOWNOACTIVATE); SetWindowPos(g_wnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
@@ -1364,12 +1758,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     if (g_exporting) { exportStep(); render(); continue; }
     if (g_playing && g_loaded) {
       double t = nextVblank();
-      int len = engine::length();
+      int len = g_exDialog ? std::min(engine::length(), g_exOut + 1) : engine::length();
       int target = g_playFrame0 + (int) std::floor((t - g_playT0) * engine::frameRateValue() + 0.5);
       int drawn = 0;
       while (g_frame < target && g_frame + 1 < len && drawn < 30 && g_loaded) { drawFrame(g_frame + 1); drawn++; }
       if (drawn == 30) startPlayClock();          // the sketch is slower than real time: don't spiral
-      if (g_frame + 1 >= len) g_playing = false;
+      if (g_exDialog && g_frame >= g_exOut) { seekTo(g_exIn); startPlayClock(); }   // the export screen loops the selection
+      else if (g_frame + 1 >= len) g_playing = false;
       render();
       continue;
     }
