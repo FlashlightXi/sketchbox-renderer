@@ -41,7 +41,7 @@ void setup() {
   size(1920, 1080);
   frameRate(60);
   setLength(10 * 60);              // 10 seconds
-  font = loadFont("Segoe UI");     // installed font, or a .ttf in data/
+  font = loadFont("Segoe UI");     // installed font, or a .ttf / .otf in data/
 }
 
 void draw() {                      // frame() = 0, 1, 2, ...
@@ -92,7 +92,7 @@ Line numbers, smooth scrolling, a draggable scrollbar (with markers for errors, 
 The code font is JetBrains Mono when installed, then Cascadia Mono, then Consolas.
 
 ## Layout
-- `src/`: the app (`app.cpp`), renderer (`engine.cpp`), TrueType reader and rasterizer (`font.cpp`), GL loader (`gl.cpp`), NVENC exporter (`exporter.cpp`), and the sketch compiler (`builder.cpp`).
+- `src/`: the app (`app.cpp`), renderer (`engine.cpp`), TrueType / OpenType reader and rasterizer (`font.cpp`), GL loader (`gl.cpp`), NVENC exporter (`exporter.cpp`), and the sketch compiler (`builder.cpp`).
 - `include/sketchbox.h`: the sketch API.
 
 ## License
